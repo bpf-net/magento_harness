@@ -1,0 +1,8 @@
+{
+  "description": "Harness + the magento-core skill (flows, recipes, patterns), a separate skill installed as ~/.claude/skills/magento-core and not part of this repo. Compared with 'harness' to decide whether the skill earns its place.",
+  "claude_args": [
+    "--settings",
+    "{\"skillOverrides\": {\"magento-core\": \"on\"}}"
+  ],
+  "env": {}
+}

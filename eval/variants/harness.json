@@ -1,0 +1,5 @@
+{
+  "description": "Harness only: plugin magento-harness, the old magento-core skill (flows, recipes) hidden. Baseline for the flows decision and for regression runs after every harness change.",
+  "claude_args": ["--settings", "{\"skillOverrides\": {\"magento-core\": \"off\"}}"],
+  "env": {}
+}

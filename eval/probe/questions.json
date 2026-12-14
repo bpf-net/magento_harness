@@ -1,0 +1,131 @@
+[
+  {
+    "id": "q01-order-before-save",
+    "question": "I need to change the order data right before it is saved, when the order is created from a quote, regardless of the channel (checkout, REST, GraphQL). Which event, dispatched in which core method, is the right one?",
+    "all": [
+      "sales_model_service_quote_submit_before",
+      "QuoteManagement"
+    ],
+    "any": []
+  },
+  {
+    "id": "q02-msi-reservations",
+    "question": "Where (class and extension mechanism) does MSI create quantity reservations when an order is placed? I want to add my own logic right after it.",
+    "all": [
+      "AppendReservationsAfterOrderPlacementPlugin",
+      "OrderManagementInterface"
+    ],
+    "any": []
+  },
+  {
+    "id": "q03-cart-rule-discount",
+    "question": "Which total collector calculates the discount from cart price rules, and which class applies the rule actions to the quote items?",
+    "all": [
+      "RulesApplier"
+    ],
+    "any": [
+      "SalesRule\\\\Model\\\\Quote\\\\Discount",
+      "Quote\\\\Discount"
+    ]
+  },
+  {
+    "id": "q04-product-url-rewrite",
+    "question": "Which observer generates the product URL rewrite when a product is saved, and on which event?",
+    "all": [
+      "ProductProcessUrlRewriteSavingObserver",
+      "catalog_product_save_after"
+    ],
+    "any": []
+  },
+  {
+    "id": "q05-invoice-capture",
+    "question": "When an invoice is created with online capture: which methods does the call pass through on its way from the invoice to the payment method?",
+    "all": [
+      "Invoice"
+    ],
+    "any": [
+      "Payment::capture",
+      "getPayment\\(\\)->capture",
+      "Payment->capture",
+      "Order\\\\Payment"
+    ]
+  },
+  {
+    "id": "q06-add-to-cart-event",
+    "question": "I need an event after a product is added to the cart that fires in every channel (frontend, REST, GraphQL), not only in the cart controller. Which event is it and where is it dispatched?",
+    "all": [
+      "sales_quote_product_add_after"
+    ],
+    "any": [
+      "Quote::addProduct",
+      "addProduct"
+    ]
+  },
+  {
+    "id": "q07-customer-register-event",
+    "question": "Does the customer_register_success event fire when a customer registers through the REST API? Where is it dispatched?",
+    "all": [
+      "CreatePost"
+    ],
+    "any": [
+      "does not",
+      "doesn.t",
+      "is not",
+      "isn.t",
+      "only",
+      "not dispatched",
+      "never"
+    ]
+  },
+  {
+    "id": "q08-mview-cron",
+    "question": "An index is in Update by Schedule mode. What processes the changelog, and how (cron, class)?",
+    "all": [
+      "indexer_update_all_views",
+      "UpdateMview"
+    ],
+    "any": []
+  },
+  {
+    "id": "q09-catalog-rule-price",
+    "question": "Where does the storefront product price after catalog price rules come from?",
+    "all": [],
+    "any": [
+      "catalogrule_product_price",
+      "ProcessFrontFinalPriceObserver"
+    ]
+  },
+  {
+    "id": "q10-graphql-place-order",
+    "question": "The placeOrder GraphQL mutation: which resolver handles it, and which model class does it delegate placing the order to?",
+    "all": [
+      "Resolver\\\\PlaceOrder"
+    ],
+    "any": [
+      "Cart\\\\PlaceOrder",
+      "PlaceOrderModel"
+    ]
+  },
+  {
+    "id": "q11-rest-acl",
+    "question": "Where does Magento check the ACL (resources from webapi.xml) for a REST request?",
+    "all": [
+      "RequestValidator"
+    ],
+    "any": [
+      "checkPermissions",
+      "isAllowed"
+    ]
+  },
+  {
+    "id": "q12-payment-availability",
+    "question": "Where does Magento decide which payment methods are available for a given quote?",
+    "all": [
+      "MethodList",
+      "isAvailable"
+    ],
+    "any": [
+      "getAvailableMethods"
+    ]
+  }
+]

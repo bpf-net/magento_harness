@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# Diagnoses the harness in the current Magento 2 project: what works, what is switched off and why.
+# Read-only: never writes to the project (no `bricklayer verify`, no state dir creation).
+#   m2-doctor          human-readable report
+#   m2-doctor --json   one JSON object per check
+# Exit: 0 = no FAIL (WARN allowed), 1 = at least one FAIL, 2 = not a Magento 2 project.
+set -uo pipefail
+
+here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+plugin=$(cd "$here/.." && pwd)
+# shellcheck source=../hooks/lib.sh
+. "$plugin/hooks/lib.sh"
+
+json=0
+[ "${1:-}" = "--json" ] && json=1
+
+fails=0
+report() { # level name detail [hint]
+  [ "$1" = FAIL ] && fails=$((fails + 1))
+  if [ "$json" = 1 ]; then
+    jq -nc --arg l "$1" --arg n "$2" --arg d "$3" --arg h "${4:-}" \
+      '{level:$l, check:$n, detail:$d} + (if $h == "" then {} else {hint:$h} end)'
+  else
+    printf '%-4s  %-22s %s\n' "$1" "$2" "$3"
+    [ -n "${4:-}" ] && printf '      %-22s -> %s\n' "" "$4"
+  fi
+  return 0
+}
+
+command -v jq >/dev/null 2>&1 || { echo "FAIL  jq                     not installed on the host: hooks cannot read their input (apt install jq)"; exit 1; }
+
+if [ "${MAGENTO_HARNESS_DISABLE:-0}" = "1" ]; then
+  report WARN harness "MAGENTO_HARNESS_DISABLE=1: every hook and the MCP server are off in this session"
+fi
+unset MAGENTO_HARNESS_DISABLE
+harness_init || { report FAIL project "no Magento 2 project (bin/magento + app/etc/di.xml) at or above $PWD"; exit 2; }
+m2=$HARNESS_M2
+report OK project "$HARNESS_ROOT"
+
+# --- git: verification and the commit gate depend on it
+if harness_git_ok; then
+  branch=$(git branch --show-current 2>/dev/null)
+  report OK git "own repository, branch ${branch:-detached}"
+else
+  report WARN git "not the top of its own git repository: end-of-turn verification and the commit gate are OFF" \
+    "make the Magento root its own repository (git init) or work in a clone"
+fi
+
+# --- PHP environment
+mode=host
+if [ -n "${M2_EXEC:-}" ]; then mode="M2_EXEC ($M2_EXEC)"
+elif [ -f /.dockerenv ]; then mode="inside a container"
+elif [ -f .ddev/config.yaml ]; then
+  name=$(sed -nE 's/^name:[[:space:]]*["'\'']?([^"'\''[:space:]]+).*/\1/p' .ddev/config.yaml | head -n 1)
+  name=${name:-$(basename "$HARNESS_ROOT")}
+  if [ "$(docker inspect -f '{{.State.Running}}' "ddev-${name}-web" 2>/dev/null)" = "true" ]; then
+    mode="DDEV (docker exec ddev-${name}-web)"
+  elif command -v ddev >/dev/null 2>&1; then
+    mode="DDEV stopped (ddev exec, slow)"
+    report FAIL environment "DDEV project ${name} is not running" "ddev start"
+  else
+    mode="DDEV project, but neither the container nor ddev is available"
+  fi
+elif [ -f .env ] && grep -q '^WARDEN_ENV_TYPE=' .env && command -v warden >/dev/null 2>&1; then mode="Warden"
+fi
+report INFO environment "m2 runs commands via: $mode"
+
+if php_v=$("$m2" php -r 'echo PHP_VERSION;' </dev/null 2>/dev/null); then
+  report OK php "PHP $php_v"
+else
+  report FAIL php "m2 cannot run php in the project environment" "check the container / M2_EXEC"
+  php_v=""
+fi
+
+if [ -n "$php_v" ]; then
+  if mv=$("$m2" bin/magento --version </dev/null 2>/dev/null | head -n 1) && [ -n "$mv" ]; then
+    report OK magento "$mv"
+  else
+    report FAIL magento "bin/magento --version failed (installation, database or env.php)" "m2 bin/magento --version"
+  fi
+  "$m2" php -r 'exit(class_exists("DOMDocument") ? 0 : 1);' </dev/null 2>/dev/null \
+    && report OK ext-dom "available: XML checks run" \
+    || report WARN ext-dom "missing in this PHP: XML well-formedness checks are skipped"
+fi
+
+# --- static checks used by the per-edit hook and m2-verify
+std=${M2_PHPCS_STANDARD:-Magento2}
+if [ ! -f vendor/bin/phpcs ]; then
+  report WARN phpcs "vendor/bin/phpcs missing: coding-standard checks are skipped" "m2 composer require --dev magento/magento-coding-standard"
+elif "$m2" vendor/bin/phpcs -i </dev/null 2>/dev/null | grep -q "$std"; then
+  report OK phpcs "standard $std installed"
+else
+  report WARN phpcs "standard $std not installed: checks skipped (phpcs-unavailable)" "m2 composer require --dev magento/magento-coding-standard"
+fi
+# The same conditions m2-verify uses to run phpstan and phpunit.
+stan_cfg=""
+for c in phpstan.neon phpstan.neon.dist phpstan.dist.neon; do [ -f "$c" ] && { stan_cfg=$c; break; }; done
+if [ -z "$stan_cfg" ]; then
+  report INFO phpstan "no phpstan.neon / phpstan.neon.dist / phpstan.dist.neon: phpstan is not run"
+elif [ ! -f vendor/bin/phpstan ]; then
+  report WARN phpstan "$stan_cfg present, but vendor/bin/phpstan is missing: phpstan is not run" "m2 composer require --dev phpstan/phpstan"
+else
+  report OK phpstan "$stan_cfg: m2-verify runs phpstan"
+fi
+unit_cfg=""
+for c in dev/tests/unit/phpunit.xml dev/tests/unit/phpunit.xml.dist; do [ -f "$c" ] && { unit_cfg=$c; break; }; done
+if [ -z "$unit_cfg" ]; then
+  report WARN phpunit "dev/tests/unit/phpunit.xml(.dist) missing: unit tests are not run"
+elif [ ! -f vendor/bin/phpunit ]; then
+  report WARN phpunit "$unit_cfg present, but vendor/bin/phpunit is missing: unit tests are not run" "m2 composer install (dev dependencies)"
+else
+  report OK phpunit "$unit_cfg: m2-verify runs the unit tests of touched modules"
+fi
+[ "${M2_SKIP_DI_COMPILE:-0}" = "1" ] && report WARN di-compile "M2_SKIP_DI_COMPILE=1: setup:di:compile is not run on constructor / di.xml changes"
+
+# --- Bricklayer MCP
+# shellcheck disable=SC2016
+if bl=$("$m2" sh -c 'for b in vendor/bin/bricklayer "$HOME/.bricklayer/vendor/bin/bricklayer"; do [ -x "$b" ] && { echo "$b"; exit 0; }; done; exit 1' </dev/null 2>/dev/null); then
+  init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"m2-doctor","version":"1.0"}}}'
+  list='{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+  note='{"jsonrpc":"2.0","method":"notifications/initialized"}'
+  resp=$(printf '%s\n%s\n%s\n' "$init" "$note" "$list" | timeout 60 "$plugin/bin/m2-mcp" 2>/dev/null)
+  server=$(jq -r 'select(.id == 1) | .result.serverInfo | "\(.name) \(.version)"' <<<"$resp" 2>/dev/null)
+  tools=$(jq -r 'select(.id == 2) | .result.tools | length' <<<"$resp" 2>/dev/null)
+  if [ -n "$server" ] && [ "${tools:-0}" -gt 0 ]; then
+    report OK mcp "$bl: $server, $tools tools"
+  else
+    report WARN mcp "$bl found, but the MCP server did not answer initialize + tools/list within 60 s" \
+      "m2 $bl mcp --magento-root=/var/www/html, and the Claude Code MCP log"
+  fi
+else
+  report WARN mcp "Bricklayer not installed in the project environment: MCP tools are off, CLI fallbacks only" \
+    "$plugin/scripts/install-bricklayer.sh, then ddev restart"
+fi
+
+# --- harness state and overrides
+gd=$(git rev-parse --absolute-git-dir 2>/dev/null) && if [ -f "$gd/magento-harness/evidence.json" ]; then
+  report INFO evidence "last verification $(jq -r '.ts' "$gd/magento-harness/evidence.json" 2>/dev/null), checks: $(jq -r '.checks | join(", ")' "$gd/magento-harness/evidence.json" 2>/dev/null)"
+fi
+allow=$(env | grep -oE '^HARNESS_ALLOW_[A-Z]+=1' | cut -d= -f1 | tr '\n' ' ')
+[ -n "$allow" ] && report WARN overrides "guards switched off in this environment: $allow" "unset them unless needed for this session"
+log="${HARNESS_GUARD_LOG:-$HOME/.claude/harness/guard-log.jsonl}"
+if mkdir -p "$(dirname "$log")" 2>/dev/null && touch -a "$log" 2>/dev/null; then
+  report OK guard-log "$log ($(wc -l <"$log") entries)"
+else
+  report WARN guard-log "$log is not writable: guard decisions are not recorded"
+fi
+
+
+[ "$json" = 1 ] || { echo; [ "$fails" -eq 0 ] && echo "No failures." || echo "$fails failure(s)."; }
+[ "$fails" -eq 0 ]

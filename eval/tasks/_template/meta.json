@@ -1,0 +1,8 @@
+{
+  "project": "~/Projects/<eval copy of the client project>",
+  "base": "<commit the ticket started from>",
+  "ddev_snapshot": "<name of a DDEV snapshot matching the base, or remove this key>",
+  "timeout_s": 1800,
+  "tags": ["plugin", "checkout"],
+  "source": "<ticket id / link>"
+}

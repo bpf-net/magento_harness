@@ -1,0 +1,16 @@
+{
+  "name": "magento-harness",
+  "version": "0.1.0",
+  "description": "Claude Code harness for interactive Magento 2 backend work: m2 command wrapper, per-edit and end-of-turn verification, a commit gate with reviewer verdicts, safety guards, the Bricklayer MCP server, rules context, and explorer, plan-critic and reviewer agents",
+  "author": {
+    "name": "Łukasz Wojciechowski"
+  },
+  "license": "MIT",
+  "keywords": [
+    "magento",
+    "magento2",
+    "php",
+    "harness",
+    "verification"
+  ]
+}

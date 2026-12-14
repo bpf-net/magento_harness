@@ -1,0 +1,331 @@
+#!/usr/bin/env bash
+# Verifies the current change set of a Magento 2 project and, when everything passes, records the
+# evidence the commit gate checks (.git/magento-harness/evidence.json). On PATH via the plugin:
+#   m2-verify            verify changed PHP/PHTML/XML under M2_VERIFY_PATHS (default app/code)
+#   m2-verify --force    re-run even if this exact change set was already verified
+#   m2-verify --quiet    print nothing on success (used by the Stop hook)
+#   m2-verify --baseline on a clean tree: record which setup:di:compile and phpunit failures already
+#                        exist (.git/magento-harness/baseline.json), so they stop blocking every change.
+#                        Run by the user; the guard asks before Claude runs it.
+#
+# Checks (each only when it applies):
+#   php -l, phpcs (Magento2)   changed .php/.phtml     (phpcs only if vendor/bin/phpcs exists; only
+#                                                       violations on lines the change added or modified)
+#   xml                        changed .xml            (well-formedness)
+#   json                       changed .json           (well-formedness, jq on the host)
+#   phpstan                    changed .php            (only with vendor/bin/phpstan and phpstan.neon,
+#                                                       phpstan.neon.dist or phpstan.dist.neon)
+#   setup:di:compile           a di.xml or a constructor changed, or a PHP file was deleted
+#                              (M2_SKIP_DI_COMPILE=1 skips it)
+#   wiring                     declared plugins/observers/routes/... are loaded (bin/m2-wiring)
+#   phpunit                    touched modules that have Test/Unit (dev/tests/unit/phpunit.xml, else .xml.dist)
+#
+# Baseline: a setup:di:compile or phpunit failure passes when every error it reports is already in the
+# baseline (failing test names; for di:compile and phpunit fatals the error lines). The baseline counts
+# while its commit is HEAD or an ancestor of HEAD. Recorded in the evidence as di-compile-preexisting /
+# phpunit-preexisting:<module>. di:compile stops at the first error, so while a pre-existing one stays,
+# it cannot check the DI configuration of the change.
+#
+# Exit: 0 verified (evidence written), 1 a check failed (failures on stderr), 2 cannot verify here.
+# The evidence is written by this script, not by a PostToolUse hook: it knows its own exit status
+# regardless of how a Claude Code version shapes hook payloads.
+set -uo pipefail
+
+force=0; quiet=0; baseline=0
+for a in "$@"; do
+  case "$a" in
+    --force) force=1 ;;
+    --baseline) baseline=1 ;;
+    --quiet) quiet=1 ;;
+    -h|--help) sed -n '2,/^set /{/^#/p}' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "m2-verify: unknown option $a" >&2; exit 2 ;;
+  esac
+done
+
+self=$(readlink -f "${BASH_SOURCE[0]}")
+# shellcheck source=../hooks/lib.sh
+. "$(dirname "$self")/../hooks/lib.sh"
+MAGENTO_HARNESS_DISABLE=0 harness_init || { echo "m2-verify: no Magento 2 project (bin/magento + app/etc/di.xml) at or above $PWD" >&2; exit 2; }
+harness_git_ok || { echo "m2-verify: $HARNESS_ROOT is not the top of its own git repository; changed files cannot be determined. Run the checks by hand." >&2; exit 2; }
+command -v jq >/dev/null 2>&1 || { echo "m2-verify: jq is required" >&2; exit 2; }
+
+m2="$HARNESS_M2"
+state=$(harness_state_dir) || { echo "m2-verify: cannot create the state directory in .git" >&2; exit 2; }
+evidence="$state/evidence.json"
+baseline_file="$state/baseline.json"
+
+mapfile -t files < <(harness_changed_files)
+hash=$(harness_state_hash "${files[@]}")
+
+say() { [ "$quiet" = 1 ] || printf '%s\n' "$*"; }
+
+# The project-wide checks, run the same way for the baseline and for a change set.
+run_di() {
+  "$m2" bin/magento setup:di:compile 2>&1; local rc=$?
+  # In developer mode a leftover generated/metadata makes Magento ignore later di.xml edits.
+  # Emptied through m2 so it runs as the container user that owns the files.
+  "$m2" find generated/metadata -mindepth 1 -delete >/dev/null 2>&1 || true
+  return $rc
+}
+# phpunit.xml (a local copy) wins over phpunit.xml.dist, as in PHPUnit itself.
+phpunit_cfg() {
+  local c
+  for c in dev/tests/unit/phpunit.xml dev/tests/unit/phpunit.xml.dist; do
+    [ -f "$c" ] && { printf '%s\n' "$c"; return 0; }
+  done
+  return 1
+}
+run_phpunit() { "$m2" vendor/bin/phpunit -c "$(phpunit_cfg)" "$1/Test/Unit" 2>&1; }
+phpunit_ok() { [ -f vendor/bin/phpunit ] && phpunit_cfg >/dev/null; }
+
+# What a failure consists of, comparable between runs: the names of failing tests ("1) Class::test"),
+# or, when there are none (di:compile, a PHP fatal), the output lines without progress bars, timings
+# and banners. One per line, sorted.
+signatures() {
+  local out ids
+  out=$(tr '\r' '\n' | sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g; s/^[[:space:]]+//; s/[[:space:]]+$//')
+  ids=$(grep -E '^[0-9]+\) [^[:space:]]' <<<"$out" | sed -E 's/^[0-9]+\) //' | sort -u)
+  if [ -n "$ids" ]; then printf '%s\n' "$ids"; return; fi
+  grep -vE '^$|[0-9]+/[0-9]+ *\[|[0-9]+%|[0-9.]+ (secs?|sec|ms|MiB|MB|KiB)([^[:alnum:]]|$)|^(Compilation was started|PHPUnit [0-9]|Runtime:|Configuration:|Time:|Memory:|Random Seed:)' <<<"$out" | sort -u
+}
+
+# Usable baseline: recorded at HEAD or at an ancestor of it.
+baseline_valid() {
+  local bh
+  bh=$(jq -r '.head // empty' "$baseline_file" 2>/dev/null) || return 1
+  [ -n "$bh" ] && git merge-base --is-ancestor "$bh" HEAD 2>/dev/null
+}
+
+# preexisting KEY OUTPUT: true when every signature of OUTPUT is in the baseline for KEY.
+# Otherwise prints the signatures the baseline does not have.
+preexisting() {
+  local cur base new
+  cur=$(signatures <<<"$2")
+  baseline_valid || { printf '%s\n' "$cur"; return 1; }
+  base=$(jq -r --arg k "$1" '.failures[$k] // [] | .[]' "$baseline_file" 2>/dev/null | sort -u)
+  new=$(comm -23 <(printf '%s\n' "$cur") <(printf '%s\n' "$base") | grep -v '^$')
+  [ -n "$cur" ] && [ -z "$new" ] && return 0
+  printf '%s\n' "${new:-$cur}"
+  return 1
+}
+
+if [ "$baseline" = 1 ]; then
+  git rev-parse --verify -q HEAD >/dev/null || { echo "m2-verify --baseline: no commit yet." >&2; exit 2; }
+  if [ "${#files[@]}" -gt 0 ]; then
+    printf 'm2-verify --baseline: needs a clean tree (no changes under %s), so that it records only failures that are already committed. Changed:\n' "${M2_VERIFY_PATHS:-app/code}" >&2
+    printf '  %s\n' "${files[@]}" >&2
+    exit 1
+  fi
+  failures_json='{}'; ran=()
+  record() { # key output
+    failures_json=$(signatures <<<"$2" | jq -R . | jq -s --argjson f "$failures_json" --arg k "$1" '$f + {($k): map(select(. != ""))}')
+    echo "  $1: FAILS (recorded as pre-existing)"
+  }
+  echo "m2-verify --baseline: recording failures at $(git rev-parse --short HEAD) ..."
+  if [ "${M2_SKIP_DI_COMPILE:-0}" != "1" ]; then
+    ran+=("di-compile")
+    if out=$(run_di); then echo "  di-compile: ok"; else record "di-compile" "$out"; fi
+  fi
+  if phpunit_ok; then
+    for d in app/code/*/*/Test/Unit; do
+      [ -d "$d" ] || continue
+      mod=${d%/Test/Unit}
+      ran+=("phpunit:$mod")
+      if out=$(run_phpunit "$mod"); then echo "  phpunit:$mod: ok"; else record "phpunit:$mod" "$out"; fi
+    done
+  fi
+  jq -n --arg head "$(git rev-parse HEAD)" --arg ts "$(date -u +%FT%TZ)" --argjson failures "$failures_json" \
+     --argjson ran "$(printf '%s\n' "${ran[@]}" | jq -R . | jq -sc 'map(select(. != ""))')" \
+     '{head:$head, ts:$ts, ran:$ran, failures:$failures}' > "$baseline_file.tmp" && mv "$baseline_file.tmp" "$baseline_file"
+  echo "m2-verify --baseline: recorded ${#ran[@]} checks, $(jq '.failures | length' "$baseline_file") failing, in $baseline_file"
+  exit 0
+fi
+
+if [ "$force" = 0 ] && [ "$hash" = "$(jq -r '.hash // empty' "$evidence" 2>/dev/null)" ]; then
+  say "m2-verify: this change set (${#files[@]} files) is already verified."
+  exit 0
+fi
+
+php_files=(); tpl_files=(); xml_files=(); json_files=(); deleted=(); di_changed=0
+for f in "${files[@]}"; do
+  if [ ! -f "$f" ]; then
+    # Deleted: nothing to lint, but a removed class or di.xml can break the DI configuration.
+    deleted+=("$f")
+    case "$f" in *.php|*/di.xml) di_changed=1 ;; esac
+    continue
+  fi
+  case "$f" in
+    *.php) php_files+=("$f") ;;
+    *.phtml) tpl_files+=("$f") ;;
+    *.xml) xml_files+=("$f"); case "$f" in */di.xml) di_changed=1 ;; esac ;;
+    *.json) json_files+=("$f") ;;
+  esac
+done
+
+failures=""; checks=(); preexist=(); unbaselined=0
+# A di:compile / phpunit failure that the baseline does not explain.
+fail_new() { # key label output
+  if baseline_valid && jq -e --arg k "$1" '.failures | has($k)' "$baseline_file" >/dev/null; then
+    fail "$2" "$3
+--- not in the baseline (new since $(jq -r '.head[0:9]' "$baseline_file")):
+$(preexisting "$1" "$3")"
+  else
+    unbaselined=1
+    fail "$2" "$3"
+  fi
+}
+fail() { failures+="
+=== $1 ===
+$(tail -n 40 <<<"$2")
+"; }
+
+if [ "${#files[@]}" -gt 0 ]; then
+  # php -l + phpcs
+  lint=("${php_files[@]}" "${tpl_files[@]}")
+  if [ "${#lint[@]}" -gt 0 ]; then
+    checks+=("php-l")
+    # One m2 call for all files: a container exec costs far more than php -l itself.
+    # shellcheck disable=SC2016
+    out=$("$m2" sh -c 'rc=0; for f in "$@"; do o=$(php -l "$f" 2>&1) || { printf "%s\n" "$o"; rc=1; }; done; exit $rc' sh "${lint[@]}" 2>&1) \
+      || fail "php -l" "$out"
+    if [ -f vendor/bin/phpcs ]; then
+      out=$("$m2" vendor/bin/phpcs --standard="${M2_PHPCS_STANDARD:-Magento2}" \
+            --error-severity=1 --warning-severity=8 -q --report=emacs "${lint[@]}" 2>&1)
+      rc=$?
+      if harness_phpcs_env_error "$rc" "$out"; then
+        # The standard is not installed: an environment problem, not a violation in the change.
+        # Recorded in the evidence; session-start tells the user how to fix it.
+        checks+=("phpcs-unavailable")
+      else
+        checks+=("phpcs")
+        if [ "$rc" != 0 ]; then
+          # Violations that were in the files before this change are not its fault.
+          out=$(harness_phpcs_new_only "$out" "${lint[@]}")
+          [ -z "$out" ] || fail "phpcs (${M2_PHPCS_STANDARD:-Magento2}, lines this change added or modified)" "$out"
+        fi
+      fi
+    fi
+  fi
+
+  # xml
+  if [ "${#xml_files[@]}" -gt 0 ]; then
+    # Exit 3 = this PHP has no ext-dom (cannot check), recorded as skipped, not as a failure.
+    out=$("$m2" php -r '
+        if (!class_exists("DOMDocument")) { exit(3); }
+        libxml_use_internal_errors(true);
+        $bad = 0;
+        foreach (array_slice($argv, 1) as $f) {
+            $d = new DOMDocument();
+            if (!$d->load($f)) {
+                $bad = 1;
+                foreach (libxml_get_errors() as $e) {
+                    fwrite(STDERR, "$f line {$e->line}: " . trim($e->message) . PHP_EOL);
+                }
+                libxml_clear_errors();
+            }
+        }
+        exit($bad);' -- "${xml_files[@]}" 2>&1)
+    case $? in
+      0) checks+=("xml") ;;
+      3) checks+=("xml-skipped-no-ext-dom") ;;
+      *) checks+=("xml"); fail "xml" "$out" ;;
+    esac
+  fi
+
+  # json
+  if [ "${#json_files[@]}" -gt 0 ]; then
+    checks+=("json")
+    out=""
+    for f in "${json_files[@]}"; do
+      e=$(jq empty "$f" 2>&1) || out+="$f: $e"$'\n'
+    done
+    [ -z "$out" ] || fail "json" "$out"
+  fi
+
+  # phpstan
+  # phpstan finds phpstan.neon, phpstan.neon.dist or phpstan.dist.neon in the working directory itself.
+  if [ "${#php_files[@]}" -gt 0 ] && [ -f vendor/bin/phpstan ] && { [ -f phpstan.neon ] || [ -f phpstan.neon.dist ] || [ -f phpstan.dist.neon ]; }; then
+    checks+=("phpstan")
+    out=$("$m2" vendor/bin/phpstan analyse --no-progress --error-format=raw "${php_files[@]}" 2>&1) \
+      || fail "phpstan" "$out"
+  fi
+
+  # di:compile - when DI wiring could have changed
+  ctor_changed=0
+  if [ "${#php_files[@]}" -gt 0 ]; then
+    git diff HEAD -W -- "${php_files[@]}" 2>/dev/null | grep -q '__construct' && ctor_changed=1
+    mapfile -t untracked < <(git ls-files --others --exclude-standard -- "${php_files[@]}")
+    [ "${#untracked[@]}" -gt 0 ] && grep -lq '__construct' "${untracked[@]}" 2>/dev/null && ctor_changed=1
+  fi
+  if [ "$di_changed" = 1 ] || [ "$ctor_changed" = 1 ]; then
+    if [ "${M2_SKIP_DI_COMPILE:-0}" = "1" ]; then
+      checks+=("di-compile-skipped")
+    else
+      if out=$(run_di); then
+        checks+=("di-compile")
+      elif preexisting "di-compile" "$out" >/dev/null; then
+        checks+=("di-compile-preexisting"); preexist+=("setup:di:compile")
+      else
+        checks+=("di-compile"); fail_new "di-compile" "setup:di:compile" "$out"
+      fi
+    fi
+  fi
+
+  # wiring: the running Magento loads what the change declares (bin/m2-wiring)
+  out=$("$(dirname "$self")/m2-wiring" "${files[@]}" 2>&1)
+  case $? in
+    0) grep -qE '^(OK|FAIL|SKIP)' <<<"$out" && checks+=("wiring") ;;
+    1) checks+=("wiring"); fail "wiring (m2-wiring) - declared but not loaded by Magento" "$(grep -E -A2 '^FAIL' <<<"$out")" ;;
+    3) checks+=("wiring-skipped-no-magento-install") ;;
+    *) checks+=("wiring"); fail "wiring (m2-wiring)" "$out" ;;
+  esac
+
+  # unit tests of touched modules
+  if phpunit_ok; then
+    mapfile -t modules < <(printf '%s\n' "${files[@]}" | grep -oE '^app/code/[^/]+/[^/]+' | sort -u)
+    for mod in "${modules[@]}"; do
+      [ -d "$mod/Test/Unit" ] || continue
+      if out=$(run_phpunit "$mod"); then
+        checks+=("phpunit:$mod")
+      elif preexisting "phpunit:$mod" "$out" >/dev/null; then
+        checks+=("phpunit-preexisting:$mod"); preexist+=("phpunit $mod")
+      else
+        checks+=("phpunit:$mod"); fail_new "phpunit:$mod" "phpunit $mod" "$out"
+      fi
+    done
+  fi
+fi
+
+if [ -n "$failures" ]; then
+  # A failed run invalidates older evidence for the same change set (e.g. the environment changed).
+  [ -f "$evidence" ] && : > "$evidence"
+  printf 'm2-verify: FAILED - fix the cause, do not suppress the check.%s' "$failures" >&2
+  if [ "$unbaselined" = 1 ]; then
+    if baseline_valid; then
+      printf '\nThe baseline of pre-existing failures (%s) does not have the di:compile / phpunit failures above: this change caused them.\n' "$baseline_file" >&2
+    else
+      printf '\nIf a di:compile or phpunit failure above was already there before this change (in code it does not touch), do not work around it: tell the user. They can record it as pre-existing with `m2-verify --baseline` on a clean tree.\n' >&2
+    fi
+  fi
+  exit 1
+fi
+
+# A file edited while the checks ran makes this evidence worthless: re-hash before recording it.
+mapfile -t after < <(harness_changed_files)
+if [ "$(harness_state_hash "${after[@]}")" != "$hash" ]; then
+  echo "m2-verify: files changed while verifying; run it again." >&2
+  exit 1
+fi
+
+printf '%s\n' "${files[@]}" | jq -R . | jq -s --arg hash "$hash" --arg ts "$(date -u +%FT%TZ)" \
+  --argjson checks "$(printf '%s\n' "${checks[@]}" | jq -R . | jq -sc 'map(select(. != ""))')" \
+  '{hash:$hash, ts:$ts, files:map(select(. != "")), checks:$checks}' > "$evidence.tmp" && mv "$evidence.tmp" "$evidence"
+
+say "m2-verify: OK - ${#files[@]} files, checks: ${checks[*]:-none}. Evidence recorded for the commit gate."
+if [ "${#preexist[@]}" -gt 0 ]; then
+  say "  Pre-existing failures (same as the baseline, not caused by this change): ${preexist[*]}."
+  case " ${preexist[*]} " in *" setup:di:compile "*)
+    say "  setup:di:compile stops at the pre-existing error, so it did NOT check this change's DI configuration." ;;
+  esac
+fi
+exit 0

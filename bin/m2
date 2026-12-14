@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Runs a command inside the Magento project's PHP environment, from the project root.
+# The plugin puts bin/ on PATH, so from Claude's Bash tool it is just:
+#   m2 bin/magento cache:clean
+#   m2 vendor/bin/phpunit -c dev/tests/unit/phpunit.xml.dist app/code/Vendor/Module/Test/Unit
+#
+# Resolution order:
+#   1. $M2_EXEC  - explicit prefix, e.g. "docker exec -i -w /var/www/html myproject-php-fpm-1"
+#   2. already inside a container (/.dockerenv)               -> run directly
+#   3. DDEV project (.ddev/config.yaml): running web container   -> docker exec -i ddev-<name>-web
+#                                        otherwise, with `ddev`  -> ddev exec --raw
+#   4. Warden project (.env with WARDEN_ENV_TYPE) and `warden` -> warden env exec -T php-fpm
+#   5. otherwise                                               -> run directly on the host
+set -euo pipefail
+
+find_root() {
+  local d
+  for d in "${CLAUDE_PROJECT_DIR:-}" "$PWD"; do
+    [ -n "$d" ] || continue
+    while [ "$d" != "/" ] && [ -n "$d" ]; do
+      if [ -f "$d/bin/magento" ] && [ -f "$d/app/etc/di.xml" ]; then
+        printf '%s\n' "$d"
+        return 0
+      fi
+      d=$(dirname "$d")
+    done
+  done
+  return 1
+}
+
+if [ "$#" -eq 0 ]; then
+  echo "usage: m2 <command> [args...]   e.g. m2 bin/magento cache:status" >&2
+  exit 2
+fi
+
+root=$(find_root) || { echo "m2: no Magento 2 project (bin/magento + app/etc/di.xml) at or above $PWD" >&2; exit 2; }
+cd "$root"
+
+if [ "${M2_DEBUG:-0}" = "1" ]; then
+  echo "m2: root=$root" >&2
+fi
+
+if [ -n "${M2_EXEC:-}" ]; then
+  # shellcheck disable=SC2086
+  exec $M2_EXEC "$@"
+fi
+
+if [ -f /.dockerenv ]; then
+  exec "$@"
+fi
+
+if [ -f .ddev/config.yaml ]; then
+  # docker exec straight into the web container: ~0.1 s instead of ~0.9 s for `ddev exec`, passes
+  # arguments verbatim and forwards stdin (needed by the stdio MCP server; `ddev exec --raw` does not).
+  name=$(sed -nE 's/^name:[[:space:]]*["'\'']?([^"'\''[:space:]]+).*/\1/p' .ddev/config.yaml | head -n 1)
+  name=${name:-$(basename "$root")}
+  container="ddev-${name}-web"
+  if command -v docker >/dev/null 2>&1 && [ "$(docker inspect -f '{{.State.Running}}' "$container" 2>/dev/null)" = "true" ]; then
+    exec docker exec -i -u "$(id -u):$(id -g)" -w /var/www/html "$container" "$@"
+  fi
+  if command -v ddev >/dev/null 2>&1; then
+    exec ddev exec --raw "$@"
+  fi
+fi
+
+if [ -f .env ] && grep -q '^WARDEN_ENV_TYPE=' .env && command -v warden >/dev/null 2>&1; then
+  exec warden env exec -T php-fpm "$@"
+fi
+
+exec "$@"

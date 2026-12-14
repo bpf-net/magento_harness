@@ -1,0 +1,6 @@
+tests/.work/
+eval/results/
+.idea/
+.serena/
+eval/tasks/*
+!eval/tasks/_template/

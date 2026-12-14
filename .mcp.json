@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "magento": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/bin/m2-mcp",
+      "args": []
+    }
+  }
+}

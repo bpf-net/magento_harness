@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Summary of guard decisions from the guard log, for the monthly review: which guards fire, where,
+# and which ones are switched off by HARNESS_ALLOW_<ID> (allowed-by-env).
+#   m2-guard-report                 current month
+#   m2-guard-report 2026-12         given month (prefix of the timestamp: 2026, 2026-12, 2026-12-05)
+#   m2-guard-report all
+# Log: ${HARNESS_GUARD_LOG:-~/.claude/harness/guard-log.jsonl}. Exclude test runs with
+# HARNESS_GUARD_REPORT_EXCLUDE (regex on the project path, default: scratchpad and tests/.work dirs).
+set -uo pipefail
+
+period=${1:-$(date -u +%Y-%m)}
+[ "$period" = all ] && period=""
+log="${HARNESS_GUARD_LOG:-$HOME/.claude/harness/guard-log.jsonl}"
+exclude=${HARNESS_GUARD_REPORT_EXCLUDE:-'/scratchpad/|/tests/\.work/|^/tmp/'}
+[ -f "$log" ] || { echo "no guard log at $log"; exit 0; }
+
+jq -rs --arg p "$period" --arg x "$exclude" '
+  [ .[] | select((.ts | startswith($p)) and ((.project // "") | test($x) | not)) ] as $e
+  | if ($e | length) == 0 then "No guard decisions\(if $p == "" then "" else " in " + $p end)."
+    else
+      "Guard decisions\(if $p == "" then "" else " in " + $p end): \($e | length)",
+      "",
+      "| guard | deny | ask | allowed-by-env |",
+      "|---|---|---|---|",
+      ( $e | group_by(.guard) | sort_by(-length)[]
+        | "| \(.[0].guard) | \(map(select(.decision == "deny")) | length) | \(map(select(.decision == "ask")) | length) | \(map(select(.decision == "allowed-by-env")) | length) |" ),
+      "",
+      "Per project:",
+      ( $e | group_by(.project) | sort_by(-length)[] | "  \(length)\t\(.[0].project)" ),
+      "",
+      "Most frequent subjects (top 10):",
+      ( $e | group_by(.guard + " " + .subject) | sort_by(-length) | .[:10][]
+        | "  \(length)\t[\(.[0].guard)] \(.[0].subject | .[0:120])" ),
+      "",
+      "Review: a guard that fires often on the same harmless subject is too broad (narrow it, add a test);",
+      "allowed-by-env in daily work means the guard is in the way; a guard that never fires may be dead."
+    end
+' "$log"

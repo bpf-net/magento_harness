@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# The ticket spec of the current git branch, kept in .git/magento-harness/specs/ (never in the working tree).
+#   m2-spec path      path of the spec for the current branch (whether it exists or not)
+#   m2-spec show      print it (exit 1 when there is none)
+#   m2-spec save      replace it with stdin, e.g.  m2-spec save <<'EOF' ... EOF
+#   m2-spec list      all specs of this repository
+#   m2-spec template  the empty spec template (templates/spec.md of the plugin)
+# Written by /ticket; session-start loads it into context, reviewers check the diff against it.
+set -uo pipefail
+
+here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+# shellcheck source=../hooks/lib.sh
+. "$here/../hooks/lib.sh"
+
+unset MAGENTO_HARNESS_DISABLE
+harness_init || { echo "m2-spec: no Magento 2 project at or above $PWD" >&2; exit 2; }
+harness_git_ok || { echo "m2-spec: the Magento root is not the top of its own git repository; specs live in .git" >&2; exit 2; }
+
+spec_path() {
+  local gd branch
+  gd=$(git rev-parse --absolute-git-dir) || return 1
+  branch=$(git branch --show-current)
+  [ -n "$branch" ] || branch="detached-$(git rev-parse --short HEAD)"
+  printf '%s/magento-harness/specs/%s.md\n' "$gd" "${branch//\//__}"
+}
+
+[ "${1:-}" = template ] && { cat "$here/../templates/spec.md"; exit 0; }
+
+case "${1:-show}" in
+  path) spec_path ;;
+  show)
+    f=$(spec_path) || exit 2
+    [ -s "$f" ] || { echo "m2-spec: no spec for this branch ($f)" >&2; exit 1; }
+    cat "$f" ;;
+  save)
+    f=$(spec_path) || exit 2
+    content=$(cat)
+    [ -n "${content//[[:space:]]/}" ] || { echo "m2-spec: empty input, spec not changed" >&2; exit 1; }
+    mkdir -p "$(dirname "$f")"
+    printf '%s\n' "$content" > "$f"
+    echo "saved: $f ($(wc -l <"$f") lines)" ;;
+  list)
+    gd=$(git rev-parse --absolute-git-dir) || exit 2
+    ls -1t "$gd/magento-harness/specs/"*.md 2>/dev/null || echo "no specs" ;;
+  *) echo "usage: m2-spec path|show|save|list|template" >&2; exit 2 ;;
+esac

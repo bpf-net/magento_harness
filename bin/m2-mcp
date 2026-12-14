@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# MCP server "magento" of the magento-harness plugin (stdio). Starts Bricklayer inside the project's
+# PHP environment through m2, with write tools switched off by environment overrides.
+#
+# Bricklayer is looked up inside that environment: the project's vendor/bin/bricklayer first, then
+# ~/.bricklayer/vendor/bin/bricklayer (DDEV global homeadditions, see scripts/install-bricklayer.sh).
+#
+# The plugin is installed at user scope, so Claude Code starts this server in every session. Outside
+# a Magento project, or when Bricklayer is not installed, it serves an empty MCP server (no tools)
+# instead of failing, so non-Magento sessions do not show a broken server.
+set -uo pipefail
+
+here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+# shellcheck source=../hooks/lib.sh
+. "$here/../hooks/lib.sh"
+
+# Minimal stdio MCP server with no tools. $1 = reason, logged to stderr (Claude Code's MCP log).
+empty_server() {
+  echo "m2-mcp: $1 - serving no tools" >&2
+  command -v jq >/dev/null 2>&1 || exit 0
+  local line id method
+  while IFS= read -r line; do
+    id=$(jq -c '.id // empty' <<<"$line" 2>/dev/null) || continue
+    [ -n "$id" ] || continue                      # notifications need no answer
+    method=$(jq -r '.method // empty' <<<"$line")
+    case "$method" in
+      initialize)
+        jq -nc --argjson id "$id" --arg v "$(jq -r '.params.protocolVersion // "2025-06-18"' <<<"$line")" \
+          '{jsonrpc:"2.0", id:$id, result:{protocolVersion:$v, capabilities:{tools:{}}, serverInfo:{name:"magento-harness-empty", version:"0"}}}' ;;
+      tools/list) jq -nc --argjson id "$id" '{jsonrpc:"2.0", id:$id, result:{tools:[]}}' ;;
+      ping)       jq -nc --argjson id "$id" '{jsonrpc:"2.0", id:$id, result:{}}' ;;
+      *)          jq -nc --argjson id "$id" --arg m "$method" '{jsonrpc:"2.0", id:$id, error:{code:-32601, message:("Method not found: " + $m)}}' ;;
+    esac
+  done
+  exit 0
+}
+
+[ "${MAGENTO_HARNESS_DISABLE:-0}" = "1" ] && empty_server "MAGENTO_HARNESS_DISABLE=1"
+harness_init || empty_server "not a Magento 2 project"
+
+# Locate Bricklayer inside the PHP environment (one cheap m2 call). stdin is closed for it: m2 may use
+# `docker exec -i`, which would otherwise swallow the MCP client's first messages.
+# shellcheck disable=SC2016
+bin=$("$HARNESS_M2" sh -c 'for b in vendor/bin/bricklayer "$HOME/.bricklayer/vendor/bin/bricklayer"; do [ -x "$b" ] && { echo "$b"; exit 0; }; done; exit 1' 2>/dev/null </dev/null) \
+  || empty_server "Bricklayer not found in the project environment (run scripts/install-bricklayer.sh, then ddev restart)"
+
+# Write tools off (defence in depth: hooks/guard.sh blocks them too, and also the customer/order
+# read tools, which Bricklayer's env overrides cannot reach). code-runner never commits DB writes.
+read -ra off <<<"$(tr '\n' ' ' <<<"$HARNESS_BRICKLAYER_WRITE_TOOLS")"
+envs=(BRICKLAYER_TOOLS_CODE_RUNNER_ALLOW_WRITE=false BRICKLAYER_TOOLS_DATABASE_QUERY_MAX_ROWS=100)
+for t in "${off[@]}"; do
+  envs+=("BRICKLAYER_TOOLS_$(tr 'a-z-' 'A-Z_' <<<"$t")_ENABLED=false")
+done
+
+# shellcheck disable=SC2016
+exec "$HARNESS_M2" env "${envs[@]}" sh -c 'exec "$0" mcp --magento-root="$PWD"' "$bin"
